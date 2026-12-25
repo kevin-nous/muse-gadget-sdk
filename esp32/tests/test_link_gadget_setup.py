@@ -972,9 +972,10 @@ static bool s_bench_silent;   /* ble_server_bench_silence (the stay-reachable be
 static volatile int64_t s_bench_pause_until_us;   /* ble_server_bench_pause (>ble.pause) */
 static bool s_bench_pause_only;                    /* ...connectable only from the accept list */
 #include "adv_pace.h"
-static adv_pace_t s_adv_pace;                      /* The companion's interval */
+static adv_pace_t s_adv_pace;                      /* The advertising pace (adv_pace.h) */
 static struct ble_npl_callout s_adv_pace_co;
-static bool s_adv_pace_co_ready, s_adv_paced, s_adv_paced_fast, s_adv_pace_logged_fast;
+static bool s_adv_pace_co_ready, s_adv_paced, s_adv_duty_held;
+static int s_adv_paced_stage = -1, s_adv_pace_logged_stage = -1;
 static int64_t fake_now_us;   /* esp_timer_get_time(), for !SETUP ADV's window */
 static int64_t esp_timer_get_time(void) { return fake_now_us; }
 static bool s_safe_identity;   /* SAFE's other identity */
@@ -1134,6 +1135,69 @@ int main(void) {
     start_advertising();
     assert(starts == 0);
     marker_unknown = false;
+    /* The pace (adv_pace.h), set up: boot fast 30-50 ms, 417.5 ms at
+     * 30 s, 1 s at 15 min disconnected, duty-cycled at 60 min (10 s on,
+     * 50 s off, held against a direct start), and a talk press in an off
+     * window fast again with the clock restarted. The callout is fired
+     * by hand at each stage change, as the host task would. */
+    setup_done = true; gadget = true; companion_wants = true;
+    s_companions[0] = (ble_companion_t){ .adv_uuid128 = MG_UUID, .wants_advertising = wants };
+    s_ncompanions = 1; s_companion_advertising = false;
+    s_advertising_enabled = false; s_advertising_active = false; s_adv_turn = false;
+    s_adv_pace = (adv_pace_t){ 0 }; s_adv_pace_logged_stage = -1; s_adv_duty_held = false;
+    starts = stops = 0;
+    int64_t boot = 10000LL * 1000000;
+    fake_now_us = boot;
+    on_sync();
+    assert(starts == 1 && last_uuid == 0x5d && last_itvl_min == 48 && last_itvl_max == 80);
+    assert(s_adv_pace_co.armed && s_adv_pace_co.ticks == 30001);   /* the fast window's end */
+    fake_now_us = boot + 31LL * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 2 && stops == 1 && last_itvl_min == 668 && last_itvl_max == 668);
+    fake_now_us = boot + 15LL * 60 * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 3 && stops == 2 && last_itvl_min == 1600 && last_itvl_max == 1600);
+    fake_now_us = boot + 60LL * 60 * 1000000;
+    s_adv_pace_co.fn(NULL);   /* the duty window opens: still 1 s, restarted as its own stage */
+    assert(starts == 4 && stops == 3 && last_itvl_min == 1600);
+    fake_now_us += 10LL * 1000000;
+    s_adv_pace_co.fn(NULL);   /* off: stopped, not restarted, held on purpose */
+    assert(starts == 4 && stops == 4 && !s_advertising_active && s_adv_duty_held);
+    start_advertising();      /* a refresh in the off window is held too */
+    assert(starts == 4 && !s_advertising_active);
+    fake_now_us += 50LL * 1000000;
+    s_adv_pace_co.fn(NULL);   /* the next window */
+    assert(starts == 5 && s_advertising_active && last_itvl_min == 1600 && !s_adv_duty_held);
+    fake_now_us += 40LL * 1000000;   /* into the off window again */
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 5 && !s_advertising_active && s_adv_duty_held);
+    ble_server_adv_fast("talk press");   /* user intent: fast now, clock restarted */
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 6 && last_itvl_min == 48 && last_itvl_max == 80);
+    fake_now_us += 31LL * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 7 && last_itvl_min == 668);   /* 417.5 ms, not back to duty */
+    /* Unpaired: Link setup fast (NimBLE's default) for 5 min, 1 s, then
+     * duty-cycled at 30 min. */
+    setup_done = false; s_ncompanions = 0; s_companion_advertising = false;
+    s_advertising_enabled = false; s_advertising_active = false;
+    s_adv_pace = (adv_pace_t){ 0 }; s_adv_pace_logged_stage = -1;
+    starts = stops = 0;
+    int64_t setup = fake_now_us;
+    ble_server_begin_advertising();
+    assert(starts == 1 && last_uuid == 0x1c && last_itvl_min == 0 && last_itvl_max == 0);
+    fake_now_us = setup + 5LL * 60 * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 2 && stops == 1 && last_itvl_min == 1600 && last_itvl_max == 1600);
+    fake_now_us = setup + 30LL * 60 * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 3 && last_itvl_min == 1600);
+    fake_now_us += 10LL * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 3 && !s_advertising_active && s_adv_duty_held);
+    fake_now_us += 50LL * 1000000;
+    s_adv_pace_co.fn(NULL);
+    assert(starts == 4 && s_advertising_active && last_itvl_min == 1600);
     printf("PASS advertising\n");
     return 0;
 }

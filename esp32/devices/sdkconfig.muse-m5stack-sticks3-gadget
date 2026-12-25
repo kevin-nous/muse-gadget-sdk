@@ -1,0 +1,97 @@
+# Copyright (c) Meta Platforms, Inc. and affiliates.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The M5Stack StickS3 as a Muse Gadget (experimental, untested on hardware).
+# Load after devices/sdkconfig.muse-m5stack-sticks3:
+#   tools/muse/board.sh build sticks3-gadget
+# The board's own overlay alone is the Wi-Fi Muse build the web flasher ships.
+# This follows devices/README.md's opt-in recipe for another mic+PSRAM board:
+# the BLE gadget block of sdkconfig.muse-waveshare-s3-175c-gadget, adapted
+# below. Unlike the catalog gadgets it sets no product code or model name
+# (an SDK board advertises MuseGadget-XXXXXX), no avatar face, and no Opus
+# (SBC/LC3 only, to save the flash and CPU Opus costs on an 8 MB board).
+# PROTOTYPE (25 Dec 2026, untested on hardware): a queue partition table
+# (OTA slots cut to 3 MiB, mg_queue 1.75 MiB) so offline clips work like on
+# the 16 MB boards. CONFIG_MUSE_GADGET_BLE_QUEUE already defaults on; the
+# queue is only offered when this partition exists, and a client must still
+# turn audio_queue_enabled on (it defaults off outside standalone builds).
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_muse_8mb_queue.csv"
+
+# musegadgets BLE audio (components/muse_gadget_ble): a phone, browser or
+# gateway that connects over BLE and turns on push-to-talk gets the talk
+# button's audio as SBC or LC3; otherwise it goes to Muse over Wi-Fi as
+# before. The Muse app's BLE setup can skip Wi-Fi (token-only), and the app
+# runs the token proof on every musegadgets connection.
+CONFIG_MUSE_GADGET_BLE_AUDIO=y
+
+# Internal RAM for Wi-Fi, BLE audio and the Muse session together. The
+# board overlay already notes internal RAM is tight once Wi-Fi, BLE and
+# both VM sessions are up, and moves setup-task stacks to PSRAM; the two
+# reference Wi-Fi + BLE gadgets both end up with the static buffers and
+# the long-lived app tasks' stacks in PSRAM too (the 1.75C's gadget
+# overlay adds both, the Watcher's board overlay has the buffers and its
+# gadget overlay adds the stacks). The StickS3 has neither, so add both
+# here rather than rediscover the shortage on hardware: about 30 KB of
+# avatar/audio/captions/musegadgets statics and about 26 KB of stacks.
+# Code and rodata already run from PSRAM on this board
+# (CONFIG_SPIRAM_FETCH_INSTRUCTIONS/RODATA), so flash writes leave the
+# cache on and those tasks may write NVS; tasks that can map flash (the
+# musegadgets worker, OTA) stay internal.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+
+# Both watchdogs on, as on every BLE gadget profile (other builds keep
+# sdkconfig.defaults', off): a hang restarts the gadget by itself. The
+# windows are long so PSRAM cache stalls and busy decode stretches stay clear
+# of them: the interrupt watchdog at 1.5 s, the task watchdog at 15 s on both
+# idle tasks and the gadget watchdog's users (CONFIG_MUSE_GADGET_WDT,
+# muse_wdt.h), each a panic with its crash record the boot guard counts.
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_INT_WDT_TIMEOUT_MS=1500
+CONFIG_ESP_INT_WDT_CHECK_CPU1=y
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=y
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
+# The boot guard (muse_bootguard.h): a crash loop ends in SAFE mode, where
+# the BLE recovery tier stays up. On in the BLE gadget profiles only.
+CONFIG_MUSE_BOOTGUARD=y
+# ATT MTU exactly 247: a full 244-byte write is one 251-byte link-layer
+# packet. A write split across packets was lost when the phone stalled
+# between them (NimBLE's 30 s reassembly timeout).
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+# Speaker volume until one is saved in Settings.
+CONFIG_MUSE_DEFAULT_VOLUME=50
+
+# On-demand deep sleep (muse_input.c): on battery with the screen dark
+# the stick deep-sleeps (L3B rail cut, radios off, ~0.1 mA) 60 s after
+# the screen goes dark while disconnected, or after a bounded 10 min
+# reachable hold while connected or an approval is pending; the front
+# button wakes it and the boot path reconnects. Virtually off and not
+# connected until pressed, as on the owner's voicestick firmware;
+# stock sticks3 stays reachable in light sleep. Never on USB/charging
+# or through a capture, call, reply, pairing or update.
+CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP=y
+# Fast wake from that deep sleep (voicestick's pair): no PSRAM memtest
+# (already sdkconfig.defaults', said again so this profile keeps it),
+# and the bootloader skips image validation on a deep-sleep wake only.
+# Cold boots and OTA installs still validate, and the boot guard is
+# app-level (its RTC record; a deep-sleep reset never counts as a
+# failed boot), so neither is weakened. No secure boot here for the
+# skip to undermine; the trade is a corrupt image going unnoticed on
+# wake until the next cold boot.
+CONFIG_SPIRAM_MEMTEST=n
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y

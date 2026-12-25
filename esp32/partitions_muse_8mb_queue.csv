@@ -1,0 +1,17 @@
+# Name,    Type, SubType, Offset,   Size,    Flags
+# PROTOTYPE (25 Dec 2026, untested on hardware): partitions_muse_8mb.csv with
+# both OTA slots cut from 0x3E0000 to 0x300000 (the sticks3-gadget app is
+# 2,822,144 bytes, so 323,584 bytes / 10.3% of the slot stays free) to make
+# room for an mg_queue offline-clip partition like partitions_muse.csv's.
+# mg_queue is 0x1C0000 (1.75 MiB): about 15.3 min of 16 kb/s Opus, 7.6 min of
+# 32 kb/s LC3 or 4.0 min of 60 kb/s SBC, at most 64 clips of at most 30 s.
+# prod_data/prod_bak keep their stock offsets. OTA never rewrites the table,
+# so a board only gets this layout from a USB flash, not an OTA update.
+nvs,       data, nvs,     0x11000,  0xC000,
+otadata,   data, ota,     0x1D000,  0x2000,
+phy_init,  data, phy,     0x1F000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  0x300000,
+ota_1,     app,  ota_1,   0x320000, 0x300000,
+mg_queue,  data, 0x4D,    0x620000, 0x1C0000,
+prod_data, data, 0x40,    0x7E0000, 0x1000,
+prod_bak,  data, 0x41,    0x7E1000, 0x1000,
