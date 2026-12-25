@@ -550,6 +550,27 @@ menu "Muse"
             Optional camera support is not required and unsupported matrix
             features are explicitly skipped. Never enable in a release profile.
 
+    config MUSE_ON_DEMAND_DEEP_SLEEP
+        bool "On-demand deep sleep: virtually off until a button press"
+        depends on MUSE_ENABLED
+        default n
+        help
+            For a small battery gadget carried in a pocket (the StickS3
+            gadget overlay): on battery with the screen dark, escalate
+            past light sleep to deep sleep through the board's power_off
+            (its wake button boots the gadget and it reconnects then).
+            Disconnected, 60 s after the screen goes dark; connected or
+            with an approval pending, a bounded 10 min reachable hold
+            from the screen going dark (an approval arriving while dark
+            gets its own 10 min), then deep sleep anyway. Never on
+            USB/charging, and never during a capture, call, reply,
+            pairing, setup window, firmware update or held voice note
+            (muse_input.c). Deep sleep drops Wi-Fi and BLE and loses
+            RAM state (captions, presence, PSRAM-held notes past their
+            veto); the mg_queue flash log and NVS survive. The board's
+            power_off must cut its display/audio rail and arm a button
+            wake. Off everywhere else: stock boards stay reachable.
+
     config MUSE_WATCHER_CAMERA
         bool "SenseCAP Watcher camera capture and live preview"
         depends on MUSE_BOARD_SENSECAP_WATCHER && SPIRAM

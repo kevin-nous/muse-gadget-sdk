@@ -134,8 +134,9 @@
 #if CONFIG_MUSE_GADGET_BLE_OPUS
 #include "mg_opus_bench.h"   /* >opus.bench */
 #endif
-#if CONFIG_MUSE_GADGET_BLE_VIDEO || CONFIG_MUSE_GADGET_BLE_LIVE_CALL
-#include "mg_ble.h"
+#if CONFIG_MUSE_GADGET_BLE_VIDEO || CONFIG_MUSE_GADGET_BLE_LIVE_CALL || \
+    (CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP && CONFIG_MUSE_GADGET_BLE_AUDIO)
+#include "mg_ble.h"   /* the deep-sleep policy's update guard (mg_ble_update_ui) */
 #endif
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
 #include "muse_call.h"
@@ -1368,6 +1369,30 @@ static void watcher_buttons(unsigned ev)
 }
 #endif
 
+/* StickS3 only: halfway to the screen timeout, dim to a quarter of the
+ * chosen brightness (50% -> 12%) for the last stretch on battery. Driven
+ * through the brightness preview (muse_ui_preview_brightness), which the UI
+ * applies over the setting without saving it; ending the preview restores
+ * the setting on the next lit frame. The board has no touch slider, so
+ * nothing else uses the preview there. No-op on other boards. */
+#define DIM_AFTER_S 30
+static void dim_step(bool want)
+{
+#if CONFIG_MUSE_BOARD_M5STACK_STICKS3
+    static bool dimmed;
+    if (want && !dimmed) {
+        int dim = muse_settings_brightness() / 4;
+        muse_ui_preview_brightness(dim < 10 ? 10 : dim);
+        dimmed = true;
+    } else if (!want && dimmed) {
+        muse_ui_preview_brightness(-1);
+        dimmed = false;
+    }
+#else
+    (void)want;
+#endif
+}
+
 /* A pairing prompt wakes the screen and keeps it on; otherwise idle sleeps. */
 static void check_sleep(void)
 {
@@ -1377,6 +1402,7 @@ static void check_sleep(void)
     announce_confirm(confirm);
     bool prompt = ble.passkey || confirm;
     if (prompt) {
+        dim_step(false);
         set_asleep(false, "pairing");
         return;
     }
@@ -1386,17 +1412,18 @@ static void check_sleep(void)
         if (muse_state_asleep() && muse_state_mode(NULL) != MUSE_MODE_OFF) {
             set_asleep(false, "USB power");
         }
+        dim_step(false);
         return;
     }
-    if (muse_voice_in_call()) return;
+    if (muse_voice_in_call()) { dim_step(false); return; }
     /* On USB the screen times out as on battery (no
      * USB keep-alive; a screen_on_external_power board's USB, above, is the
      * exception); only Sleep when charged: Never holds a lit
      * one, below. The mic captures for someone: the ring stays in sight. */
-    if (muse_mic_ring_on()) return;
+    if (muse_mic_ring_on()) { dim_step(false); return; }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     /* A vibration pattern plays: it vetoes sleep until it ends. */
-    if (mg_ble_haptic_busy()) return;
+    if (mg_ble_haptic_busy()) { dim_step(false); return; }
 #endif
     int after = muse_settings_sleep_s();
     float mode_t;
@@ -1419,8 +1446,16 @@ static void check_sleep(void)
     bool turn = mode == MUSE_MODE_LISTENING || mode == MUSE_MODE_THINKING || mode == MUSE_MODE_SPEAKING;
     if ((turn && muse_state_own_turn()) || muse_voice_reply_holds_panel() || muse_input_charged_hold()) {
         s_held_seen_us = now;
+        dim_step(false);
         return;
     }
+    /* Dim for the last stretch before the timeout (dim_step): on battery,
+     * lit, idle and unheld for DIM_AFTER_S. A timeout at or under that
+     * leaves no stretch to dim in; Never (0) still dims. */
+    dim_step(muse_state_on_battery() && !muse_state_asleep() && mode == MUSE_MODE_IDLE
+             && (!after || after > DIM_AFTER_S)
+             && muse_state_idle_secs() >= DIM_AFTER_S
+             && (!s_held_seen_us || now - s_held_seen_us >= (int64_t)DIM_AFTER_S * 1000000));
     bool rested = !s_held_seen_us || now - s_held_seen_us > (int64_t)after * 1000000;
     if (after && !muse_state_asleep() && (mode == MUSE_MODE_IDLE || turn) && rested
         && muse_state_idle_secs() > after) {
@@ -2346,6 +2381,181 @@ void muse_input_prompt_armed(void)
     }
 }
 
+#if CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP
+/*
+ * On-demand deep sleep (CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP; the StickS3
+ * gadget overlay only): the stick is virtually off and NOT connected
+ * until a button press boots it and the usual boot path reconnects
+ * (Wi-Fi keeper, BLE advertising). A longer startup is the accepted
+ * price; months of standby on the 250 mAh cell instead of days of
+ * light sleep at a few mA. Modelled on the owner's voicestick
+ * firmware (60 s idle deep sleep, its guard list, L3B rail cut,
+ * front-button ext1 wake), adapted to a gadget that also owes Muse
+ * replies and approvals:
+ *
+ * - On battery, screen dark, disconnected: deep sleep 60 s after the
+ *   screen goes dark. That minute is the reconnect grace for a phone
+ *   briefly out of range or a Wi-Fi roam; past it, advertising and
+ *   keeper retries are pure drain. It pre-empts the 2 min Wi-Fi nap:
+ *   deep sleep turns both radios off anyway.
+ * - Connected (BLE client, Wi-Fi, or Link online/pairing/connecting)
+ *   at any point while dark, or an approval pending: a bounded
+ *   10 min reachable hold, counted from the screen going dark, so a
+ *   reply or approval after a turn still lands and range-edge
+ *   flapping (or the Wi-Fi nap dropping the association) neither
+ *   extends nor shortens it. An approval arriving while dark gets
+ *   its own 10 min from when it is first seen. Then deep sleep even
+ *   if still connected or the approval is still pending: bounded,
+ *   or a stuck approval drains the cell; both are still on the
+ *   phone/server when a press reconnects.
+ * - Never on USB/charging (fresh power recheck at entry, as
+ *   voicestick does), and never through the guards below. The
+ *   mg_queue clip log is flash and survives; a queue upload cut off
+ *   by the hold expiring resumes on the next connection (there is
+ *   no uploading flag to guard on). RAM state does not survive:
+ *   captions, presence and PSRAM-held Wi-Fi notes past their
+ *   notes_waiting veto are lost, as on any restart.
+ * - Entry is the board's power_off directly, not shut_down(): no
+ *   goodbye on a dark screen, and the guards already prove nothing
+ *   is capturing, playing or in a call to end gracefully. The board
+ *   must refuse before cutting any rail if it cannot sleep (the
+ *   StickS3 checks the buttons are released first), cut its
+ *   display/audio rail, clear stale wake sources and arm its wake
+ *   button. A press held through the wake boot is ignored until
+ *   release (muse_gpio_button_init's held_at_init), so waking is
+ *   press, release, press to talk; wake-and-record like voicestick
+ *   needs an early-capture path and is deferred.
+ *
+ * Mode seam: there is no MUSE/NOTE/DICTATE user-mode system yet
+ * (muse_mode_t is turn state, not a user mode). When it lands, feed
+ * the persisted mode in here: NOTE/DICTATE take the disconnected
+ * 60 s deadline even while connected (voicestick behaviour), MUSE
+ * keeps the hold above. The toggle seam is the aux key
+ * (menu_button: short press is the menu, so a long press is free).
+ * Input task only; checked each loop, so entry can lag the deadline
+ * by one paused wait (up to NAP_WAIT_MS while Wi-Fi naps).
+ */
+#define DEEP_SLEEP_DISCONNECTED_US (60LL * 1000000)
+#define DEEP_SLEEP_HOLD_US (10LL * 60 * 1000000)
+#define DEEP_SLEEP_MIN_UPTIME_US (45LL * 1000000)   /* past the boot guard's 30 s healthy mark */
+#define DEEP_SLEEP_RETRY_US (60LL * 1000000)        /* after a refused entry, don't hammer */
+
+static int64_t s_dark_since_us;    /* the screen went dark; 0 while lit */
+static int64_t s_hold_until_us;    /* the reachable hold's end; 0 for none */
+static int64_t s_deep_retry_us;    /* a refused entry waits until here */
+static bool s_approval_held;       /* this approval already got its hold */
+
+static bool deep_sleep_connected(void)
+{
+    muse_ble_status_t ble;
+    muse_ble_status(&ble);
+    muse_link_state_t link = muse_link_state();
+    bool connected = muse_wifi_connected() || ble.state == MUSE_BLE_CONNECTED
+                     || link == MUSE_LINK_ONLINE || link == MUSE_LINK_PAIRING
+                     || link == MUSE_LINK_CONNECTING;
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+    connected = connected || mg_voice_client_linked();
+#endif
+    return connected;
+}
+
+static bool deep_sleep_approval(void)
+{
+    muse_presence_t presence = MUSE_PRESENCE_UNKNOWN;
+    char text[1];
+    uint32_t version = UINT32_MAX;   /* force the copy */
+    muse_state_presence(&presence, text, sizeof(text), &version);
+    return presence == MUSE_PRESENCE_APPROVAL;
+}
+
+/* Why deep sleep must not happen now, or NULL. The voicestick guard
+ * list (capture, upload, OTA, pairing, USB, button held) in this
+ * firmware's signals. */
+static const char *deep_sleep_blocked(int64_t now)
+{
+    if (!muse_board->power_off) return "no board power_off";
+    if (now < DEEP_SLEEP_MIN_UPTIME_US) return "boot still settling";
+    if (!muse_state_on_battery_real()) return "USB, charging or no battery";
+    if (muse_console_host()) return "USB host attached";
+    if (s_talk_down || mic_live()) return "mic live";
+    muse_mode_t mode = muse_state_mode(NULL);
+    if (mode != MUSE_MODE_IDLE && mode != MUSE_MODE_ERROR) return "a turn is running";
+    if (!muse_voice_resting()) return "voice not resting";
+    if (muse_voice_wifi_busy() || muse_voice_notes_waiting()) return "a voice note is in flight or held";
+    if (muse_voice_reply_holds_panel() || muse_voice_sound_playing() || muse_voice_clip_pending()) {
+        return "a reply is playing";
+    }
+    muse_ble_status_t ble;
+    muse_ble_status(&ble);
+    muse_link_state_t link = muse_link_state();
+    if (ble.passkey || link == MUSE_LINK_CONFIRM || link == MUSE_LINK_PAIRING
+        || muse_ble_setup_window_open() || muse_local_press_prompting()) {
+        return "pairing or setup";
+    }
+    if (muse_menu_is_open()) return "menu open";
+    if (atomic_load(&s_bench_talk_busy) || bench_hold_due_ms() >= 0) return "a bench hold is queued";
+    if (s_power_off_requested || s_power_off_armed || s_restart_requested) return "power-off or restart asked";
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (mg_voice_capturing() || mg_voice_capture_requested()) return "a client capture is open";
+    if (mg_voice_playing() || mg_voice_reply_waiting()) return "a client reply is playing";
+    uint8_t update_pct;
+    uint8_t update = mg_ble_update_ui(&update_pct);   /* 1 writing, 2 installing, 4 asking; 3 stopped may sleep */
+    if (update == 1 || update == 2 || update == MG_BLE_UPDATE_UI_ASK) return "a firmware update";
+#endif
+    return NULL;
+}
+
+static void update_on_demand_deep_sleep(void)
+{
+    int64_t now = esp_timer_get_time();
+    if (!muse_state_asleep() || !muse_ui_dark()) {
+        s_dark_since_us = s_hold_until_us = 0;
+        s_approval_held = false;
+        return;
+    }
+    if (!s_dark_since_us) {
+        s_dark_since_us = now;
+    }
+    bool approval = deep_sleep_approval();
+    if (approval && !s_approval_held) {
+        if (now + DEEP_SLEEP_HOLD_US > s_hold_until_us) {
+            s_hold_until_us = now + DEEP_SLEEP_HOLD_US;
+        }
+        ESP_LOGI(TAG, "approval pending: reachable hold for 10 min, then deep sleep");
+    }
+    s_approval_held = approval;
+    if (deep_sleep_connected() && s_dark_since_us + DEEP_SLEEP_HOLD_US > s_hold_until_us) {
+        s_hold_until_us = s_dark_since_us + DEEP_SLEEP_HOLD_US;
+    }
+    int64_t deadline = s_dark_since_us + DEEP_SLEEP_DISCONNECTED_US;
+    if (s_hold_until_us > deadline) {
+        deadline = s_hold_until_us;
+    }
+    if (now < deadline || now < s_deep_retry_us) {
+        return;
+    }
+    const char *why = deep_sleep_blocked(now);
+    if (why) {
+        return;   /* rechecked next loop; the deadline has passed, so it goes once clear */
+    }
+    /* Fresh power, not the last sample: USB may have arrived inside
+     * the paused wait. Unknown power never sleeps. */
+    muse_power_t p = { .battery_pct = -1 };
+    if (!muse_board->read_power || muse_board->read_power(&p) != ESP_OK || p.usb || p.charging) {
+        ESP_LOGI(TAG, "deep sleep refused on a fresh power check (usb=%d charging=%d)", p.usb, p.charging);
+        s_deep_retry_us = now + DEEP_SLEEP_RETRY_US;
+        return;
+    }
+    ESP_LOGI(TAG, "on-demand deep sleep: dark %lld s, connected=%d approval=%d; a button press reconnects",
+             (long long)((now - s_dark_since_us) / 1000000), deep_sleep_connected(), approval);
+    esp_err_t err = muse_board->power_off();
+    /* Only reached if the board refused (a button held): still whole,
+     * by the board contract above. Wait before asking again. */
+    ESP_LOGW(TAG, "deep sleep refused by the board (%s); retrying in 60 s", esp_err_to_name(err));
+    s_deep_retry_us = esp_timer_get_time() + DEEP_SLEEP_RETRY_US;
+}
+#endif /* CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP */
+
 static void input_task(void *arg)
 {
     (void)arg;
@@ -2558,6 +2768,9 @@ static void input_task(void *arg)
         paused = update_power();
         bool napping = update_wifi_nap(now, paused);
         muse_battery_note_state(muse_state_asleep(), s_cpu_low);
+#if CONFIG_MUSE_ON_DEMAND_DEEP_SLEEP
+        update_on_demand_deep_sleep();   /* may not return: deep sleep until a button press */
+#endif
         /* Paused, anything but a button (a pairing prompt, an image) is
          * noticed within REST_WAIT_MS. Napping, nothing comes over the
          * network; USB power arriving is noticed within NAP_WAIT_MS. */

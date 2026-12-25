@@ -122,6 +122,13 @@ static char s_noise_host[256] = NOISE_DEFAULT_HOST;
 
 #define RECONNECT_MIN_MS          1000
 #define RECONNECT_MAX_MS          15000
+// Nobody is watching a dark screen, and a server gone a quarter hour is not
+// coming back in the next fifteen seconds: the cap rises to two minutes
+// while the screen is off or the session has been down that long (USB gets
+// the same cap; waking the screen cuts a wait short, reconnect_delay).
+// Auth failures keep their own minute (RECONNECT_AUTH_FAILED_MS).
+#define RECONNECT_LONG_MAX_MS     120000
+#define RECONNECT_LONG_AFTER_US   (15LL * 60 * 1000000)
 #define RECONNECT_AUTH_FAILED_MS  60000
 #define RECONNECT_DELAY_STEP_MS   250
 #define KEEPALIVE_INTERVAL_MS     60000
@@ -3132,14 +3139,25 @@ static bool update_reconnect_policy(session_result_t result,
         *backoff_ms = RECONNECT_AUTH_FAILED_MS;
         return false;
     }
+    // Down since the first short session of this run (shared by the Wi-Fi
+    // and BLE session backoffs: either way Muse is out of reach).
+    static int64_t disconnected_since_us;
     if (up_ms > STABLE_SESSION_MS) {
         *short_failures = 0;
         *backoff_ms = RECONNECT_MIN_MS;
+        disconnected_since_us = 0;
         return false;
     }
+    int64_t now_us = esp_timer_get_time();
+    if (!disconnected_since_us) disconnected_since_us = now_us;
+    bool slow = now_us - disconnected_since_us >= RECONNECT_LONG_AFTER_US;
+#if CONFIG_MUSE_ENABLED
+    slow = slow || muse_state_asleep();   // screen off: nobody is waiting on it
+#endif
+    uint32_t cap_ms = slow ? RECONNECT_LONG_MAX_MS : RECONNECT_MAX_MS;
     if (*short_failures < UINT8_MAX) (*short_failures)++;
     *backoff_ms *= 2;
-    if (*backoff_ms > RECONNECT_MAX_MS) *backoff_ms = RECONNECT_MAX_MS;
+    if (*backoff_ms > cap_ms) *backoff_ms = cap_ms;
     if (*short_failures >= VM_REFRESH_FAILURES) {
         *short_failures = 0;
         return true;
@@ -3148,7 +3166,15 @@ static bool update_reconnect_policy(session_result_t result,
 }
 
 static void reconnect_delay(uint32_t delay_ms) {
+#if CONFIG_MUSE_ENABLED
+    bool was_asleep = muse_state_asleep();
+#endif
     while (s_running && delay_ms > 0) {
+#if CONFIG_MUSE_ENABLED
+        // Waking the screen is someone asking for Muse now: don't sit out a
+        // screen-off wait (up to RECONNECT_LONG_MAX_MS) in front of them.
+        if (was_asleep && !muse_state_asleep()) break;
+#endif
         uint32_t step = delay_ms < RECONNECT_DELAY_STEP_MS
                         ? delay_ms : RECONNECT_DELAY_STEP_MS;
         vTaskDelay(pdMS_TO_TICKS(step));

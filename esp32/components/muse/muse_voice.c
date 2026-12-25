@@ -329,7 +329,9 @@ _Static_assert(PRE_CHUNKS * MUSE_AUDIO_CHUNK * 1000 / MUSE_AUDIO_RATE >= HOLD_MS
 #endif
 #define HELD_TRIES 8                            /* then a saved note is dropped */
 #define HELD_POLL_MS 5000                       /* resting with notes saved: check for Wi-Fi this often */
-#define HELD_KEEP_US (30LL * 60 * 1000000)      /* muse_voice_notes_waiting() */
+#define HELD_KEEP_US (5LL * 60 * 1000000)       /* muse_voice_notes_waiting(): saved notes veto the Wi-Fi nap
+                                                 * this long from the oldest one's recording, then stay
+                                                 * queued while it naps and go on the next wake/connect */
 #define RETRY_MIN_US (15LL * 1000000)
 #define RETRY_MAX_US (120LL * 1000000)
 #define STALL_US (30LL * 1000000)               /* Muse took none of a note this long: give up */

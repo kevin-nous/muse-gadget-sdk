@@ -69,11 +69,20 @@ static struct {
     .volume = CONFIG_MUSE_DEFAULT_VOLUME,
     .speaker_on = true,
     .mic_gain = MUSE_MIC_GAIN_TUNED,
+#if CONFIG_MUSE_BOARD_M5STACK_STICKS3
+    /* A 250 mAh pocket stick, virtually off between presses: half brightness
+     * and a 1 min screen timeout until the person chooses otherwise (a saved
+     * setting always wins). The timeout is the board's one timeout, so it
+     * runs on USB too unless Sleep when charged is set to Never. */
+    .brightness = 50,
+    .sleep_s = 60,
+#else
     .brightness = 100,
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
     .sleep_s = 300,   /* 5 min on battery; USB keeps its screen on (muse_board_t.screen_on_external_power) */
 #else
     .sleep_s = 120,   /* desk and dev boards: 2 min */
+#endif
 #endif
     .sleep_charged = true,
     .talk = MUSE_TALK_BUTTON,   /* "Button only" by default; boards without the choice ignore it */

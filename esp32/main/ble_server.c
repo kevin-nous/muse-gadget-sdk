@@ -122,16 +122,26 @@ static bool s_bench_pause_only;
 static ble_addr_t s_bench_pause_peer[2];   // the address as public and as random static: either type
 static struct ble_npl_callout s_bench_pause_co;
 static bool s_bench_pause_co_ready;
-// The companion's advertising interval, fast for 30 s after a trigger,
-// then 417.5 ms (adv_pace.h). s_adv_paced: the running advertisement is the
-// paced one (the companion's, set up), at s_adv_paced_fast.
+// The advertising pace (adv_pace.h): staged down the longer nobody
+// answers -- fast, then 417.5 ms, 1 s at 15 min disconnected, duty-cycled
+// at 60 min; unpaired setup advertising backs off too (fast 5 min, 1 s,
+// duty-cycled at 30 min). s_adv_paced: the running advertisement is a
+// paced one, at s_adv_paced_stage. The callout fires at each stage change
+// on the host task, which restarts or holds advertising to match. Set-up
+// pacing is the gadget companion's (BLE audio builds, as before); unpaired
+// pacing is every build's, since Link setup is every build's worst
+// absent-phone state. SAFE, bench and HOMEHUB-persistent advertising are
+// exempt (start_advertising).
 static adv_pace_t s_adv_pace;
-static bool s_adv_paced, s_adv_paced_fast;
-#if CONFIG_MUSE_GADGET_BLE_AUDIO
+static bool s_adv_paced;
+static int s_adv_paced_stage = -1;   // adv_pace_stage_t, -1: none running
+static bool s_adv_duty_held;         // advertising held off by a duty-cycle off window
 static struct ble_npl_callout s_adv_pace_co;
-static bool s_adv_pace_co_ready, s_adv_pace_logged_fast;
-#endif
-static void adv_pace_fast_now(const char *why);
+static bool s_adv_pace_co_ready;
+static int s_adv_pace_logged_stage = -1;
+static void adv_pace_boot_now(void);
+static void adv_pace_disconnect_now(void);
+static void adv_pace_connected_now(void);
 // SAFE mode can't serve Muse, so it advertises as someone else: a static
 // random address derived from the public one, the name
 // "SAFE-<product>-<tail>" and no service UUIDs, so neither a phone's saved
@@ -1197,6 +1207,16 @@ static void shutdown_stack(bool release_memory) {
     s_advertising_enabled = false;
     ESP_LOGI(TAG, "shutting down BLE");
     host_wdt_stop();   // the host task ends on purpose
+    // The pace callout can be armed 45 min out (adv_pace.h): stop it, so
+    // it never fires into a stopped stack's event queue. The next start
+    // re-inits it (adv_pace_kick / adv_pace_arm).
+    if (s_adv_pace_co_ready) {
+        ble_npl_callout_stop(&s_adv_pace_co);
+        s_adv_pace_co_ready = false;
+    }
+    s_adv_paced = false;
+    s_adv_paced_stage = -1;
+    s_adv_duty_held = false;
 
     int rc = ble_gap_adv_stop();
     if (rc != 0) {
@@ -1299,6 +1319,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
                 s_conn_seq++;   /* the re-setup prompt's per-connection gap */
 #endif
                 s_ever_reachable = true;
+                adv_pace_connected_now();   // no fast window or stage clock while a link is up
                 muse_local_press_link_new();   // a press counts for the link that's up when it comes
 #if CONFIG_MUSE_GATT_DBHASH
                 gatt_dbhash_conn(s_conn_handle, true);
@@ -1309,6 +1330,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
             } else {
                 s_advertising_active = false;
                 ESP_LOGI(TAG, "connect failed status=%d", event->connect.status);
+                adv_pace_disconnect_now();   // a lost attempt paces like a lost link (flap damping included)
                 if (!s_shutting_down) start_advertising();
             }
             break;
@@ -1330,7 +1352,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg) {
             link_pairing_reset();
             factory_test_on_disconnect();
             if (s_cb.on_client_disconnected) s_cb.on_client_disconnected();
-            adv_pace_fast_now("disconnect");   // fast for 30 s from the link's loss
+            adv_pace_disconnect_now();   // fast from the link's loss, unless flapping damps it
             if (!s_shutting_down && s_advertising_enabled) start_advertising();
             else if (!s_shutting_down && s_companion_advertising) start_advertising();
             else if (!s_shutting_down && advertised_companion()) start_advertising();
@@ -1381,6 +1403,63 @@ static bool bench_setup_adv(void) {
     return s_bench_setup_until_us && esp_timer_get_time() < s_bench_setup_until_us;
 }
 
+static void adv_pace_event(struct ble_npl_event *ev);
+#if CONFIG_MUSE_GADGET_BLE_AUDIO
+#define ADV_PACE_PAIRED_BOARDS 1
+#else
+#define ADV_PACE_PAIRED_BOARDS 0
+#endif
+
+// Which pace applies now: unpaired while setup is unset, paired once set
+// up. An unreadable setup marker reads as set up (config_setup_unset is
+// false), so it paces as paired and offers no setup, as before.
+static adv_pace_mode_t adv_pace_mode_now(void) {
+    return config_setup_unset() ? ADV_PACE_MODE_UNPAIRED : ADV_PACE_MODE_PAIRED;
+}
+
+// Whether the pace governs advertising now. Exempt: SAFE's recovery
+// identity (it must stay findable), the bench's explicit windows
+// (!SETUP ADV, ble.pause to one address), and a HOMEHUB-persistent
+// companion interval the caller configured. Set-up pacing only on BLE
+// audio builds (the companion's, as before); unpaired pacing everywhere.
+static bool adv_pace_applies(bool homehub_interval) {
+    if (s_safe_identity || bench_setup_adv() || s_bench_pause_only || homehub_interval) return false;
+    return adv_pace_mode_now() == ADV_PACE_MODE_UNPAIRED || ADV_PACE_PAIRED_BOARDS;
+}
+
+static void adv_pace_log_stage(adv_pace_stage_t stage, adv_pace_mode_t mode, const char *why) {
+    if ((int)stage == s_adv_pace_logged_stage && !why) return;
+    s_adv_pace_logged_stage = (int)stage;
+    if (why) {
+        ESP_LOGI(TAG, "adv: %s (%s)", adv_pace_stage_name(stage, mode), why);
+    } else {
+        ESP_LOGI(TAG, "adv: %s", adv_pace_stage_name(stage, mode));
+    }
+}
+
+// Arm the stage-change callout for the next change (or the bench setup
+// window's end, whichever first: its exempt advertising must hand back
+// to the pace when it runs out, even without a turn to end it). Any
+// task, as the triggers are; the host task applies the change. While a
+// link is up nothing is armed: the disconnect re-arms.
+static void adv_pace_arm(void) {
+    if (!s_started || s_shutting_down || !s_synced) return;
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) return;
+    int64_t now = esp_timer_get_time();
+    int64_t next = adv_pace_next_change_us(&s_adv_pace, now, adv_pace_mode_now());
+    if (s_bench_setup_until_us > now && (!next || s_bench_setup_until_us < next)) {
+        next = s_bench_setup_until_us;
+    }
+    if (!next) return;
+    if (!s_adv_pace_co_ready) {
+        ble_npl_callout_init(&s_adv_pace_co, nimble_port_get_dflt_eventq(), adv_pace_event, NULL);
+        s_adv_pace_co_ready = true;
+    }
+    int64_t delay_ms = (next - now) / 1000 + 1;
+    if (delay_ms < 1) delay_ms = 1;
+    ble_npl_callout_reset(&s_adv_pace_co, ble_npl_time_ms_to_ticks32((uint32_t)delay_ms));
+}
+
 // What advertising should carry now: Link setup's UUID (link), a companion's
 // (other), both taking turns, or nothing (returns false).
 static bool advertising_wanted(bool *link, const ble_companion_t **other) {
@@ -1424,15 +1503,37 @@ static void start_advertising(void) {
     advp.disc_mode = BLE_GAP_DISC_MODE_GEN;
     // >ble.pause=SECS,ADDR: found by anyone, connectable only from the accept list.
     advp.filter_policy = s_bench_pause_only ? BLE_HCI_ADV_FILT_CONN : BLE_HCI_ADV_FILT_NONE;
+    bool homehub_interval = false;
 #if CONFIG_HOMEHUB_BLE_PERSISTENT
     // When only the companion service is advertising (after setup), advertise
     // slowly: each advertising event takes the shared radio from Wi-Fi. Setup
-    // keeps NimBLE's fast 30-60 ms default.
+    // keeps NimBLE's fast 30-60 ms default. A configured interval wins over
+    // the pace (adv_pace_applies).
     if (!config_setup_unset() || !s_advertising_enabled) {
         advp.itvl_min = BLE_GAP_ADV_ITVL_MS(s_companion_interval_ms);
         advp.itvl_max = advp.itvl_min + BLE_GAP_ADV_ITVL_MS(20);
+        homehub_interval = true;
     }
 #endif
+    // The pace (adv_pace.h): staged intervals, and in a duty-cycle off
+    // window no advertising at all -- the callout restarts it when the
+    // window opens. Every path that wants advertising comes through
+    // here, so the off window holds against refreshes and recoveries
+    // alike; only the exempt advertisements (adv_pace_applies) bypass it.
+    int64_t pace_now = esp_timer_get_time();
+    adv_pace_mode_t pace_mode = adv_pace_mode_now();
+    bool paced = adv_pace_applies(homehub_interval);
+    adv_pace_stage_t pace_stage = ADV_PACE_STAGE_FAST;
+    if (paced) {
+        adv_pace_note(&s_adv_pace, pace_now, pace_mode);
+        pace_stage = adv_pace_stage(&s_adv_pace, pace_now, pace_mode);
+        if (pace_stage == ADV_PACE_STAGE_DUTY_OFF) {
+            s_adv_duty_held = true;   // off on purpose: ble_server_reachable_now
+            adv_pace_log_stage(pace_stage, pace_mode, NULL);
+            adv_pace_arm();
+            return;
+        }
+    }
 
     // Adv packet: flags + 128-bit service UUID + manufacturer data (~26 bytes).
     // Manufacturer data: 0xFFFF (test/unassigned company ID) + the flags byte.
@@ -1464,21 +1565,23 @@ static void start_advertising(void) {
             adv.appearance = appearance;
             adv.appearance_is_present = 1;
         }
-        if (!config_setup_unset()) {
-            // Fast (30-50 ms) for 30 s after boot, a disconnect or a
-            // talk press with no app; then Apple's 417.5 ms.
-            bool fast = adv_pace_fast(&s_adv_pace, esp_timer_get_time());
-            adv_pace_itvl(&s_adv_pace, esp_timer_get_time(), &advp.itvl_min, &advp.itvl_max);
-            s_adv_paced = true;
-            s_adv_paced_fast = fast;
-        } else {
-            // Before setup the companion takes turns with Link setup: 100-150 ms.
+        if (paced) {
+            adv_pace_itvl(&s_adv_pace, pace_now, pace_mode, true, &advp.itvl_min, &advp.itvl_max);
+        } else if (config_setup_unset()) {
+            // Exempt before setup (bench/SAFE): the companion's turn at
+            // 100-150 ms, as the pace's fast stage also gives it.
             advp.itvl_min = BLE_GAP_ADV_ITVL_MS(100);
             advp.itvl_max = BLE_GAP_ADV_ITVL_MS(150);
-            s_adv_paced = false;
         }
+        // Exempt and set up: the interval already set stands (HOMEHUB's,
+        // or NimBLE's default).
     } else {
-        s_adv_paced = false;
+        if (paced) {
+            // Link's payload paces too: its turn beside the companion's,
+            // and setup advertising on its own. Unpaired and fast it
+            // keeps NimBLE's fast default (adv_pace_itvl gives 0, 0).
+            adv_pace_itvl(&s_adv_pace, pace_now, pace_mode, false, &advp.itvl_min, &advp.itvl_max);
+        }
         adv.uuids128 = (ble_uuid128_t *)&SVC_UUID;
         adv.mfg_data = mfg_data;
         adv.mfg_data_len = sizeof(mfg_data);
@@ -1499,6 +1602,8 @@ static void start_advertising(void) {
     int rc = ble_gap_adv_set_fields(&adv);
     if (rc != 0) {
         ESP_LOGE(TAG, "adv_set_fields rc=%d", rc);
+        s_adv_paced = false;
+        s_adv_paced_stage = -1;
         return;
     }
 
@@ -1514,7 +1619,9 @@ static void start_advertising(void) {
     }
 
     rc = ble_gap_adv_start(s_safe_identity && !s_safe_public ? BLE_OWN_ADDR_RANDOM : BLE_OWN_ADDR_PUBLIC, NULL,
-                           rotate ? ADV_TURN_MS : BLE_HS_FOREVER, &advp, gap_event_cb, NULL);
+                           rotate ? (paced ? adv_pace_turn_ms(&s_adv_pace, pace_now, pace_mode) : ADV_TURN_MS)
+                                  : BLE_HS_FOREVER,
+                           &advp, gap_event_cb, NULL);
     if (rc != 0 && s_safe_identity && !s_safe_public) {
         // Never a silent SAFE board, and never the Muse identity: the public
         // address with the SAFE name, no Muse UUIDs, and
@@ -1526,13 +1633,22 @@ static void start_advertising(void) {
     }
     if (rc != 0) {
         ESP_LOGE(TAG, "adv_start rc=%d", rc);
+        s_adv_paced = false;
+        s_adv_paced_stage = -1;
     } else {
         s_advertising_active = true;
         s_ever_reachable = true;
         s_adv_link = link;
         s_adv_other = other;
+        s_adv_paced = paced;
+        s_adv_paced_stage = paced ? (int)pace_stage : -1;
+        s_adv_duty_held = false;
         ESP_LOGI(TAG, "advertising as %s%s", name,
                  rotate ? " (taking turns)" : show_other ? " (companion)" : "");
+        if (paced) {
+            adv_pace_log_stage(pace_stage, pace_mode, NULL);
+            adv_pace_arm();   // the next stage change restarts or holds this
+        }
     }
 }
 
@@ -1620,51 +1736,91 @@ bool ble_server_muse_gatt_refused(void) {
     return s_safe_identity && s_safe_public;
 }
 
-#if CONFIG_MUSE_GADGET_BLE_AUDIO
-// On the NimBLE host task: the fast window started or ended. A running
-// paced advertisement restarts at the interval due now; at the end, the
-// slow set (logged).
+// On the NimBLE host task: a stage changed (or a trigger asked for the
+// next round). A running paced advertisement at the wrong stage stops
+// and restarts at the stage due now -- in a duty-cycle off window
+// start_advertising holds it off the air; an exempt advertisement
+// (SAFE, bench, HOMEHUB) is left alone. Nothing running: start what's
+// wanted (a duty window opening, a press's wake window), with every
+// other gate -- quiet, stall, bench pause, wanted -- still deciding in
+// start_advertising. Then arm the next change.
 static void adv_pace_event(struct ble_npl_event *ev) {
     (void)ev;
+    if (!s_synced || s_shutting_down) return;   // on_sync's boot trigger arms it
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) return;   // the disconnect re-arms
     int64_t now = esp_timer_get_time();
-    bool fast = adv_pace_fast(&s_adv_pace, now);
-    if (!fast && s_adv_pace_logged_fast) {
-        s_adv_pace_logged_fast = false;
-        ESP_LOGI(TAG, "adv: slow 417.5 ms");
-    }
-    if (s_advertising_active && s_adv_paced && s_adv_paced_fast != fast) {
+    adv_pace_mode_t mode = adv_pace_mode_now();
+    adv_pace_note(&s_adv_pace, now, mode);
+    adv_pace_stage_t stage = adv_pace_stage(&s_adv_pace, now, mode);
+    // The bench setup window ran out under its exempt advertisement with
+    // no turn to end it: restart, so the pace governs again.
+    bool bench_over = s_bench_setup_until_us && now >= s_bench_setup_until_us
+                      && s_advertising_active && !s_adv_paced && !s_safe_identity && !s_bench_pause_only;
+    if (bench_over || (s_advertising_active && s_adv_paced && s_adv_paced_stage != (int)stage)) {
         ble_gap_adv_stop();
         s_advertising_active = false;
-        start_advertising();
+        s_adv_paced = false;
+        s_adv_paced_stage = -1;
     }
-    if (fast) {
-        ble_npl_callout_reset(&s_adv_pace_co, ble_npl_time_ms_to_ticks32((uint32_t)((s_adv_pace.fast_until_us - now) / 1000) + 1));
-    }
+    if (!s_advertising_active) start_advertising();
+    adv_pace_arm();
 }
-#endif
 
-// A fast window for 30 s from now (boot, a disconnect, a talk press
-// with no app connected), re-armed by each trigger. Any task: the host task
-// applies it. Without BLE gadget audio nothing is paced (no companion has a
-// UUID of its own): no window, no log.
-static void adv_pace_fast_now(const char *why) {
-#if CONFIG_MUSE_GADGET_BLE_AUDIO
-    if (!s_started || s_shutting_down) return;
+// A pace trigger from any task: record it, log the stage it grants, and
+// wake the host task's next round to apply it (restart fast, open the
+// duty window, or settle at the damped stage).
+static void adv_pace_kick(void) {
     if (!s_adv_pace_co_ready) {
         ble_npl_callout_init(&s_adv_pace_co, nimble_port_get_dflt_eventq(), adv_pace_event, NULL);
         s_adv_pace_co_ready = true;
     }
-    adv_pace_trigger(&s_adv_pace, esp_timer_get_time(), why);
-    s_adv_pace_logged_fast = true;
-    ESP_LOGI(TAG, "adv: fast 30 s (%s)", why);
     ble_npl_callout_reset(&s_adv_pace_co, 1);   // the host task's next round
-#else
-    (void)why;
-#endif
 }
 
+static void adv_pace_boot_now(void) {
+    if (!s_started || s_shutting_down) return;
+    adv_pace_mode_t mode = adv_pace_mode_now();
+    adv_pace_boot(&s_adv_pace, esp_timer_get_time(), mode);
+    adv_pace_log_stage(ADV_PACE_STAGE_FAST, mode, "boot");
+    adv_pace_kick();
+}
+
+static void adv_pace_disconnect_now(void) {
+    if (!s_started || s_shutting_down) return;
+    int64_t now = esp_timer_get_time();
+    adv_pace_mode_t mode = adv_pace_mode_now();
+    bool fast = adv_pace_disconnect(&s_adv_pace, now, mode);
+    adv_pace_log_stage(adv_pace_stage(&s_adv_pace, now, mode), mode,
+                       fast ? "disconnect" : "disconnect, flap-damped");
+    adv_pace_kick();
+}
+
+static void adv_pace_connected_now(void) {
+    adv_pace_connected(&s_adv_pace, adv_pace_mode_now());
+    s_adv_duty_held = false;
+    s_adv_pace_logged_stage = -1;   // the next stage after this link logs afresh
+}
+
+// Setup being entered while unpaired (ble_server_begin_advertising's
+// transition): fast for 5 min again.
+static void adv_pace_setup_now(void) {
+    if (!s_started || s_shutting_down) return;
+    adv_pace_setup_begin(&s_adv_pace, esp_timer_get_time());
+    adv_pace_log_stage(ADV_PACE_STAGE_FAST, ADV_PACE_MODE_UNPAIRED, "setup");
+    adv_pace_kick();
+}
+
+// A talk press with no app connected (mg_glue's adv_fast): fast again
+// and the stage clock restarted, unless repeated no-app presses damp
+// it to a duty wake window (adv_pace.h). Any task.
 void ble_server_adv_fast(const char *why) {
-    adv_pace_fast_now(why);
+    if (!s_started || s_shutting_down) return;
+    int64_t now = esp_timer_get_time();
+    adv_pace_mode_t mode = adv_pace_mode_now();
+    bool fast = adv_pace_press(&s_adv_pace, now, mode, why);
+    adv_pace_log_stage(adv_pace_stage(&s_adv_pace, now, mode), mode,
+                       fast ? why : "talk press, damped");
+    adv_pace_kick();
 }
 
 static void on_sync(void) {
@@ -1702,7 +1858,7 @@ static void on_sync(void) {
 #if CONFIG_MUSE_GATT_DBHASH
     gatt_dbhash_sync();   // the hash over the live table, before anyone can read it
 #endif
-    adv_pace_fast_now("boot");   // fast for 30 s after boot
+    adv_pace_boot_now();   // fast after boot (30 s set up, 5 min unpaired), then staged down
     start_advertising();
     muse_boot_mark("advertising");
     static bool s_version_logged;
@@ -1877,6 +2033,10 @@ void ble_server_set_quiet(bool quiet) {
 
 void ble_server_begin_advertising(void) {
     if (!s_started || s_shutting_down) return;
+    // Entering setup advertising while unpaired re-arms its fast window
+    // (adv_pace.h); asking again while it's already on does not, so a
+    // caller repeating itself can't hold setup advertising fast.
+    if (!s_advertising_enabled && config_setup_unset()) adv_pace_setup_now();
     s_advertising_enabled = true;
     update_advertising();
 }
@@ -2309,6 +2469,15 @@ bool ble_server_reachable_now(void) {
     if (!s_started || s_shutting_down) return true;   // shut down on purpose (Link builds after setup)
     if (s_quiet) return true;                         // paused on purpose (Wi-Fi video)
     if (s_bench_pause_until_us) return true;          // paused on purpose (>ble.pause, at most 600 s)
+    // Duty-cycled off on purpose (adv_pace.h): the window opens again
+    // within 50 s, and a talk press opens it at once. Without this the
+    // boot guard's 30 s stay-reachable check would restart a gadget for
+    // pacing itself, and count it towards SAFE. A stalled protocol or
+    // the bench's silence still reads unreachable, as before.
+    if (s_adv_duty_held && !s_stall_quiet && !s_bench_silent
+        && adv_pace_stage(&s_adv_pace, esp_timer_get_time(), adv_pace_mode_now()) == ADV_PACE_STAGE_DUTY_OFF) {
+        return true;
+    }
     return s_synced && (s_advertising_active || s_conn_handle != BLE_HS_CONN_HANDLE_NONE);
 }
 
