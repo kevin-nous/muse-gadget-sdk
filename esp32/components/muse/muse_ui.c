@@ -193,7 +193,9 @@ static int s_w, s_h;
 static bool s_small;
 static bool s_tall;         /* compact, with room above and below Muse (StickS3) */
 static bool s_long;         /* tall enough for a page of the reply under Muse */
+static bool s_tiny_land;    /* tiny landscape (StickS3 sideways): filled left column, text right */
 static int s_canvas_px;     /* Muse's size on screen */
+static int s_caption_lines = 2;   /* small screen caption band lines (tall panels: more) */
 static int s_dy;            /* full layout: offset from a 466 px tall screen */
 static lv_indev_t *s_indev;
 static lv_obj_t *s_tv;
@@ -846,6 +848,7 @@ static int s_read_top, s_ring_in;   /* where a read page may start, and the ring
 static int s_read_art;          /* the bottom of Muse's small picture over a read page */
 static int s_spk_x, s_spk_y;    /* the speaker's own place, from the screen's centre (build_answer) */
 static int s_big_y;             /* Muse's centre at full size */
+static int s_muse_x;            /* Muse's centre x (tiny landscape: left of the captions) */
 static int s_muse_y;            /* and now */
 static bool s_muse_up;          /* long layout: up out of the reply's way */
 static int s_from_px, s_from_y, s_to_px, s_to_y;
@@ -1591,11 +1594,23 @@ static const lv_font_t *caption_font(void)
 #endif
 }
 
-/* The small screen's caption band: two lines of unscii-8, as replies are paged
+/* The small screen's caption band: s_caption_lines of unscii-8 (two, or more
+ * on a tall panel whose avatar leaves room below it), as replies are paged
  * there, 2 px apart with 2 px above and below. */
 static int caption_band_h(void)
 {
-    return 2 * lv_font_get_line_height(&lv_font_unscii_8) + 2 + 2 * 2;
+    return s_caption_lines * lv_font_get_line_height(&lv_font_unscii_8)
+        + (s_caption_lines - 1) * 2 + 2 * 2;
+}
+
+/* Tiny landscape's caption column: clear of the avatar canvas and its
+ * glow on the left (text starting inside the canvas mangled first
+ * characters), to an 18 px gutter on the right holding the talk hint
+ * (right-middle) and aux hint (top-right). On the StickS3 (240 px,
+ * 64 px avatar) that is x=68..222, 154 px = 19 unscii-8 columns. */
+static int tiny_land_caption_w(void)
+{
+    return s_w - s_canvas_px - 22;
 }
 
 /* Where the small screen's band sits: full width along the bottom, above the
@@ -1786,7 +1801,7 @@ static void move_muse_t(void *obj, int32_t t)
     (void)obj;
     set_canvas_px(s_from_px + (s_to_px - s_from_px) * t / 256);
     s_muse_y = s_from_y + (s_to_y - s_from_y) * t / 256;
-    lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_muse_y);
+    lv_obj_align(s_canvas, LV_ALIGN_CENTER, s_muse_x, s_muse_y);
 }
 
 /* Eases Muse to `px` centred at `y`, from wherever it is now. */
@@ -2877,7 +2892,8 @@ static void build_screen(void)
     int cap_top = cap_bottom - cap_h;
     int meter_y = cap_top - 6 - METER_SEG_PX / 2;
     int art_bottom = meter_y - METER_SEG_PX / 2 - 4;
-    s_big_y = s_small ? 0 : art_bottom - (s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W));
+    s_big_y = s_tiny_land ? -s_h / 2 + s_canvas_px / 2 + 2
+        : s_small ? 0 : art_bottom - (s_canvas_px / 2 - ART_BLANK_ROWS * (s_canvas_px / MUSE_PX_W));
     if (s_home) {
         s_big_y = s_hg.muse_y;
     }
@@ -2898,7 +2914,7 @@ static void build_screen(void)
     muse_image_init();
     s_canvas = lv_image_create(face);
     lv_image_set_src(s_canvas, &s_muse_src);
-    lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
+    lv_obj_align(s_canvas, LV_ALIGN_CENTER, s_muse_x, s_big_y);
     s_muse_y = s_big_y;
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_canvas, on_canvas_clicked, LV_EVENT_CLICKED, NULL);
@@ -2924,7 +2940,12 @@ static void build_screen(void)
     lv_obj_set_flex_flow(status, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(status, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(status, s_small ? 4 : 8, 0);
-    lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 20 + s_dy);
+    if (s_tiny_land) {
+        /* Under Muse in the left column, not centred over the text. */
+        lv_obj_align(status, LV_ALIGN_TOP_LEFT, 4, s_canvas_px + 26);
+    } else {
+        lv_obj_align(status, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 40 : s_small ? 1 : 20 + s_dy);
+    }
     s_mute_icon = muse_board->audio_init && !s_home ? make_label(status, &lv_font_montserrat_14, COLOR_DIM) : NULL;
     s_wifi_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
     s_ble_icon = make_label(status, &lv_font_montserrat_14, COLOR_DIM);
@@ -2933,7 +2954,7 @@ static void build_screen(void)
     s_listen_icon = make_mic(status, s_small ? 10 : 14);
     lv_obj_add_flag(s_listen_icon, LV_OBJ_FLAG_HIDDEN);
 #endif
-    s_power_lbl = make_label(status, &lv_font_unscii_8, COLOR_DIM);
+    s_power_lbl = make_label(status, &lv_font_unscii_8, s_tiny_land ? COLOR_LIT : COLOR_DIM);
     lv_obj_set_flag(status, LV_OBJ_FLAG_HIDDEN, s_home);   /* the home's battery stands in */
 
     /* The compact layout leaves the state to the avatar and the caption,
@@ -2941,8 +2962,15 @@ static void build_screen(void)
     /* Sentence case in the UI font; the compact layout keeps its 8 px cell. */
     s_state_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20, 0xffffff);
     lv_obj_set_style_text_letter_space(s_state_lbl, s_small ? 1 : 0, 0);
-    lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 64 : s_small ? 22 : 40 + s_dy);
-    lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
+    if (s_tiny_land) {
+        lv_obj_set_style_text_align(s_state_lbl, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_size(s_state_lbl, s_canvas_px + 4, LV_SIZE_CONTENT);
+        lv_label_set_long_mode(s_state_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(s_state_lbl, LV_ALIGN_TOP_LEFT, 4, s_canvas_px + 6);
+    } else {
+        lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 64 : s_small ? 22 : 40 + s_dy);
+    }
+    lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && !s_tiny_land && s_h < 200);
 
     /* This gadget's own name, dim under the state while it's unpaired: with
      * more than one on the bench, the screen says which one to pick in the
@@ -2960,6 +2988,12 @@ static void build_screen(void)
     }
 #endif
     lv_obj_align(s_name_lbl, LV_ALIGN_TOP_MID, 0, name_y);
+    if (s_tiny_land) {
+        lv_obj_set_style_text_align(s_name_lbl, LV_TEXT_ALIGN_LEFT, 0);
+        lv_obj_set_size(s_name_lbl, s_canvas_px + 4, LV_SIZE_CONTENT);
+        lv_label_set_long_mode(s_name_lbl, LV_LABEL_LONG_MODE_DOTS);
+        lv_obj_align(s_name_lbl, LV_ALIGN_TOP_LEFT, 4, s_canvas_px + 44);
+    }
     if (muse_board->rim_controls) {
         /* Safe chord below the round panel's top, not the full 466 px width, and clear of the rim icons on the rows
          * each line's text takes (the state's Montserrat 20 runs below its box). */
@@ -2972,7 +3006,7 @@ static void build_screen(void)
     }
     /* Same rule as the state label: a square 128 px screen centres Muse over
      * these rows, so there's nowhere to put this without covering the face. */
-    lv_obj_set_flag(s_name_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
+    lv_obj_set_flag(s_name_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && !s_tiny_land && s_h < 200);
     if (s_home) {
         /* The home's date / state line says these (muse_home.c). */
         lv_obj_add_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN);
@@ -2981,7 +3015,7 @@ static void build_screen(void)
     }
     /* Muse's status shows only in the state label (update_status): a face
      * without it doesn't wake for an approval. */
-    muse_state_show_presence(!s_home && !(s_small && !s_tall && s_h < 200));
+    muse_state_show_presence(!s_home && !(s_small && !s_tall && !s_tiny_land && s_h < 200));
 #if CONFIG_MUSE_GADGET_BLE_LIVE_CALL
     /* A live call shows in the name's place (the name's gone once a client is
      * connected); on the home, over its state line. */
@@ -2998,8 +3032,31 @@ static void build_screen(void)
     }
 #endif
     if (s_small) {
-        /* Two lines over the bottom of the face, on a dark band so they stay
-         * legible. A tall screen has room to keep them above the mic icon. */
+        if (s_tall && !s_long) {
+            /* A tall panel with a smaller avatar has room under Muse for
+             * more caption lines: fill down to the band's usual bottom
+             * (above the mic icon), and page replies to match. At the
+             * default 128 px avatar this stays at two lines. */
+            int avatar_bottom = s_h / 2 + s_big_y + s_canvas_px / 2;
+            int avail = s_h + SMALL_BAND_Y - avatar_bottom - 4;
+            int pitch = lv_font_get_line_height(&lv_font_unscii_8) + 2;
+            int lines = (avail - 4 + 2) / pitch;
+            s_caption_lines = lines < 2 ? 2 : lines > 8 ? 8 : lines;
+            muse_state_set_page(SMALL_BAND_W / 8, s_caption_lines);
+        }
+        if (s_tiny_land) {
+            /* Tiny landscape: the text column runs the full height right
+             * of the filled left column (Muse, state, status, name),
+             * up to the talk hint's gutter on the right edge
+             * (tiny_land_caption_w). */
+            int pitch = lv_font_get_line_height(&lv_font_unscii_8) + 2;
+            int lines = (s_h - 8 - 4 + 2) / pitch;
+            s_caption_lines = lines < 2 ? 2 : lines > 14 ? 14 : lines;
+            muse_state_set_page(tiny_land_caption_w() / 8, s_caption_lines);
+        }
+        /* Caption lines over the bottom of the face, on a dark band so they
+         * stay legible. A tall screen has room to keep them above the mic
+         * icon. */
         lv_obj_set_size(s_caption_lbl, SMALL_BAND_W, caption_band_h());
         lv_obj_set_style_pad_ver(s_caption_lbl, 2, 0);
         lv_obj_set_style_text_line_space(s_caption_lbl, 2, 0);
@@ -3008,6 +3065,11 @@ static void build_screen(void)
         lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
         /* Touch screens need the caption above the navigation dots too. */
         lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
+        if (s_tiny_land) {
+            lv_obj_set_size(s_caption_lbl, tiny_land_caption_w(), caption_band_h());
+            lv_obj_set_style_text_align(s_caption_lbl, LV_TEXT_ALIGN_LEFT, 0);
+            lv_obj_align(s_caption_lbl, LV_ALIGN_TOP_RIGHT, -18, 6);
+        }
 #if CONFIG_MUSE_CJK_FONT
         /* CJK doesn't fit unscii-8's cell, so a reply with CJK in it fills the
          * band in the 16 px caption font instead: one line at a time, or two
@@ -3814,9 +3876,15 @@ static void build_overlays(void)
     lv_obj_remove_style_all(s_pair);
     lv_obj_set_size(s_pair, s_small ? s_w - 8 : 300, s_small ? LV_SIZE_CONTENT : 150);
     lv_obj_center(s_pair);
+    if (s_tiny_land) {
+        /* Beside Muse, not over it: the text column's width, top-aligned
+         * with it, clear of the hint gutter. */
+        lv_obj_set_size(s_pair, tiny_land_caption_w() - 8, LV_SIZE_CONTENT);
+        lv_obj_align(s_pair, LV_ALIGN_TOP_RIGHT, -18, 8);
+    }
     lv_obj_set_flex_flow(s_pair, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(s_pair, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_ver(s_pair, s_small ? 10 : 18, 0);
+    lv_obj_set_style_pad_ver(s_pair, s_tiny_land ? 6 : s_small ? 10 : 18, 0);
     lv_obj_set_style_pad_hor(s_pair, s_small ? 6 : 16, 0);
     lv_obj_set_style_pad_row(s_pair, s_small ? 4 : 10, 0);
     lv_obj_set_style_radius(s_pair, s_small ? 10 : 24, 0);
@@ -4178,7 +4246,7 @@ static void update_chrome(float now)
 #if LV_USE_SNAPSHOT
     if (!paired && s_bench_demo) shown = "MuseGadget-DEMO";
 #endif
-    int name_w = muse_board->rim_controls ? lv_obj_get_style_width(s_name_lbl, 0) : s_w;
+    int name_w = muse_board->rim_controls || s_tiny_land ? lv_obj_get_style_width(s_name_lbl, 0) : s_w;
     if (name_cw > 0 && (int)strlen(shown) * name_cw > name_w) {
         const char *tail = strrchr(shown, '-');
         if (tail && tail[1]) {
@@ -4505,10 +4573,15 @@ static void set_full_reply(bool on)
         lv_obj_align(s_caption_lbl, LV_ALIGN_TOP_MID, 0, FULL_REPLY_TOP);
         set_full_font();
     } else {
-        lv_obj_set_size(s_caption_lbl, SMALL_BAND_W, caption_band_h());
+        lv_obj_set_size(s_caption_lbl, s_tiny_land ? tiny_land_caption_w() : SMALL_BAND_W,
+                        caption_band_h());
         lv_obj_set_style_bg_opa(s_caption_lbl, LV_OPA_70, 0);
         lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
+        if (s_tiny_land) {
+            lv_obj_align(s_caption_lbl, LV_ALIGN_TOP_RIGHT, -18, 6);
+        } else {
+            lv_obj_align(s_caption_lbl, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
+        }
 #if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_LATIN_FONT
         set_caption_font(lv_label_get_text(s_caption_lbl));   /* the band's font, padding, height and long mode */
 #else
@@ -5543,6 +5616,11 @@ esp_err_t muse_ui_start(void)
     if (s_canvas_px > MUSE_PIXEL_MAX_PX) {
         s_canvas_px = MUSE_PIXEL_MAX_PX;   /* the largest the renderer draws (muse_pixel.h) */
     }
+    /* A tiny landscape panel (the StickS3 turned sideways, 240x135): Muse
+     * heads a filled left column (state, status, name under it) and the
+     * caption column takes the rest of the width, full height. */
+    s_tiny_land = s_small && s_w > s_h && s_w <= 260 && s_h <= 160;
+    s_muse_x = s_tiny_land ? -s_w / 2 + s_canvas_px / 2 + 4 : 0;
     s_dy = (s_h - 466) / 2;
     if (!s_small && muse_board->round && s_dy < 0) {
         /* A shorter screen moves the labels out towards its edges, but a

@@ -116,7 +116,8 @@ static const muse_board_t s_sim_board = {
  * MUSE_SIM_BOARD picks the panel: watcher (default, 412 round), stopwatch
  * (466 round, rim keys), w175 (the Waveshare S3 1.75C: 466 round, side
  * keys), mosaico (480 square, 70 px corners), c6 (368x448
- * rectangle) or wg1200 (the WeatherXM WG1200: 480 square, square corners),
+ * rectangle), wg1200 (the WeatherXM WG1200: 480 square, square corners)
+ * or sticks3 (the M5Stack StickS3: 135x240 rectangle, no touch),
  * so the UI screens render at each board's size.
  */
 static muse_board_t s_board;
@@ -226,6 +227,45 @@ const muse_board_t *sim_board_get(void)
         s_board.talk_button = "boot";
         s_board.aux_button = "pwr";
         s_board.talk_hint = (muse_button_hint_t){ LV_ALIGN_TOP_RIGHT, -12, 40 };
+    } else if (which && !strcmp(which, "sticks3")) {
+        /* As boards/board_m5stack_sticks3.c: a 1.14" 135x240 rectangle,
+         * no touch, talk on the front button under the screen, aux on the
+         * side button. */
+        s_board.name = "M5Stack StickS3 Simulator";
+        /* Prototype: a 64 px avatar (1x cells) instead of the 128 px the UI
+         * defaults to on this panel; MUSE_SIM_AVATAR_PX overrides for
+         * size comparisons (0 = the UI default). */
+        const char *avatar_px = getenv("MUSE_SIM_AVATAR_PX");
+        s_board.avatar_px = avatar_px ? atoi(avatar_px) : 64;
+        s_board.width = 135;
+        s_board.height = 240;
+        s_board.round = false;
+        s_board.touch = false;
+        s_board.corner_px = 0;
+        s_board.diagonal_in = 1.14f;
+        s_board.panel_w_mm = 14.2;
+        s_board.talk_button = "front";
+        s_board.aux_button = "side";
+        s_board.talk_hint = (muse_button_hint_t){ LV_ALIGN_BOTTOM_MID, 0, -4 };
+        s_board.aux_hint = (muse_button_hint_t){ LV_ALIGN_RIGHT_MID, -2, 61 };
+    } else if (which && !strcmp(which, "sticks3-land")) {
+        /* Prototype: the StickS3 turned 90 degrees anticlockwise, 240x135.
+         * The front (talk) button ends up on the right, the side (aux)
+         * button along the top edge. */
+        s_board.name = "M5Stack StickS3 Landscape Simulator";
+        const char *avatar_px = getenv("MUSE_SIM_AVATAR_PX");
+        s_board.avatar_px = avatar_px ? atoi(avatar_px) : 64;
+        s_board.width = 240;
+        s_board.height = 135;
+        s_board.round = false;
+        s_board.touch = false;
+        s_board.corner_px = 0;
+        s_board.diagonal_in = 1.14f;
+        s_board.panel_w_mm = 25.4;
+        s_board.talk_button = "front";
+        s_board.aux_button = "side";
+        s_board.talk_hint = (muse_button_hint_t){ LV_ALIGN_RIGHT_MID, -4, 0 };
+        s_board.aux_hint = (muse_button_hint_t){ LV_ALIGN_TOP_RIGHT, -2, 2 };
     } else if (which && !strcmp(which, "wg1200")) {
         /* As boards/board_wxm_wg1200.c: a 4.0" 480x480 square panel with
          * square corners, the ring kept (no_ring false), a 288 px avatar,

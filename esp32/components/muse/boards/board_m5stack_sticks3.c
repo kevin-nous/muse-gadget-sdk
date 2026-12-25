@@ -25,6 +25,7 @@
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
 #include "driver/ledc.h"
+#include "driver/rtc_io.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_codec_dev_defaults.h"
@@ -46,10 +47,17 @@
 
 static const char *TAG = "board";
 
-#define LCD_W 135
-#define LCD_H 240
-#define LCD_GAP_X 52               /* the 135x240 window in the controller's 240x320 */
-#define LCD_GAP_Y 40
+/* Landscape: the stick turned anticlockwise, front (talk) button on the
+ * right, side (aux) button along the top edge. The panel is native
+ * 135x240 portrait; MADCTL swap_xy + mirror_x (below) turns it in
+ * hardware, as on the Cardputer ADV, so LVGL sees 240x135 and the
+ * adapter stays at ROTATE_0. Gaps are the portrait window's (52, 40)
+ * in the swapped addressing: x takes the portrait y gap, y is the
+ * mirrored portrait x gap (240 - 52 - 135 = 53). */
+#define LCD_W 240
+#define LCD_H 135
+#define LCD_GAP_X 40
+#define LCD_GAP_Y 53
 #define LCD_HOST SPI3_HOST
 #define LCD_SCLK GPIO_NUM_40
 #define LCD_MOSI GPIO_NUM_39
@@ -57,7 +65,7 @@ static const char *TAG = "board";
 #define LCD_DC GPIO_NUM_45
 #define LCD_RST GPIO_NUM_21
 #define LCD_BL GPIO_NUM_38
-#define DRAW_BUF_LINES 32
+#define DRAW_BUF_LINES 16   /* 240 wide now: keep the two DMA buffers near their portrait size */
 
 #define I2C_SDA GPIO_NUM_47
 #define I2C_SCL GPIO_NUM_48
@@ -243,10 +251,12 @@ static lv_display_t *display_start(lv_indev_t **touch)
     if (esp_lcd_new_panel_st7789(io, &panel_cfg, &s_panel) != ESP_OK) {
         return NULL;
     }
-    /* Portrait, the front button below the screen. */
+    /* Landscape, anticlockwise: talk button right, aux along the top. */
     esp_lcd_panel_reset(s_panel);
     esp_lcd_panel_init(s_panel);
     esp_lcd_panel_invert_color(s_panel, true);
+    esp_lcd_panel_swap_xy(s_panel, true);
+    esp_lcd_panel_mirror(s_panel, true, false);
     esp_lcd_panel_set_gap(s_panel, LCD_GAP_X, LCD_GAP_Y);
     esp_lcd_panel_disp_on_off(s_panel, true);
 
@@ -385,22 +395,48 @@ static esp_err_t read_power(muse_power_t *out)
 }
 
 /*
- * Screen, audio and amp power off, then deep sleep until either button is
- * pressed; the ESP32-S3 draws microamps. Double-clicking the power button has
- * the PMIC cut the rest, and a click turns it back on.
+ * Screen, audio and amp power off, then deep sleep until the front
+ * (talk) button is pressed; the ESP32-S3 draws microamps and the
+ * L3B rail cut takes the LCD and codec with it (~0.1 mA whole
+ * device). Front button only, as on the owner's voicestick
+ * firmware: the side button along the top edge is too easy to
+ * press in a pocket, and one wake gesture is the on-demand model
+ * (press, it boots and reconnects). Double-clicking the power
+ * button has the PMIC cut the rest, and a click turns it back on.
+ *
+ * A button still held refuses before anything is cut, bounded: the
+ * caller (the menu's power-off, or the on-demand deep-sleep policy
+ * in muse_input.c) stays whole and may ask again. Once the rail is
+ * cut there is no way back but the wake boot, which re-powers it
+ * in init().
  */
 static esp_err_t power_off(void)
 {
+    for (int waited_ms = 0; gpio_get_level(TALK_GPIO) == 0 || gpio_get_level(AUX_GPIO) == 0; waited_ms += 20) {
+        if (waited_ms >= 2000) {
+            ESP_LOGW(TAG, "power off refused: a button is still held");
+            return ESP_ERR_INVALID_STATE;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
     set_brightness(0);
     esp_lcd_panel_disp_on_off(s_panel, false);
     pmic_update(PMIC_GPIO_OUT, PMIC_SPK | PMIC_L3B, false);
-    while (gpio_get_level(TALK_GPIO) == 0 || gpio_get_level(AUX_GPIO) == 0) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    vTaskDelay(pdMS_TO_TICKS(50));
-    /* The buttons' pull-ups are on the rail that stays up in deep sleep. */
-    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext1_wakeup_io(BIT64(TALK_GPIO) | BIT64(AUX_GPIO), ESP_EXT1_WAKEUP_ANY_LOW),
-                        TAG, "button wake");
+    /* Clear stale wake sources from light sleep (its GPIO wakes, the
+     * PM timer): left armed, one wakes the deep sleep at once. */
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    /* Keep RTC peripherals powered so the wake pin's pull-up holds
+     * in deep sleep; the buttons' own pull-ups are on the rail that
+     * stays up, and the RTC pull-up is belt and braces against the
+     * pin floating low and self-waking (voicestick's recipe). */
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    rtc_gpio_init(TALK_GPIO);
+    rtc_gpio_set_direction(TALK_GPIO, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(TALK_GPIO);
+    rtc_gpio_pullup_en(TALK_GPIO);
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext1_wakeup_io(BIT64(TALK_GPIO), ESP_EXT1_WAKEUP_ANY_LOW),
+                        TAG, "front button wake");
+    vTaskDelay(pdMS_TO_TICKS(50));   /* a press in here is the wake: it reboots at once */
     esp_deep_sleep_start();
     return ESP_FAIL;
 }
@@ -424,12 +460,14 @@ static const muse_board_t s_board = {
     .round = false,
     .touch = false,
     .diagonal_in = 1.14f,
+    .avatar_px = 64,            /* native 1x cells; the 128 default starves captions */
     .talk_button = "front",
     .aux_button = "side",
-    /* Talk sits under the screen; the side button is on the right edge,
-     * below the middle. */
-    .talk_hint = { LV_ALIGN_BOTTOM_MID, 0, -4 },    /* the front button is under the screen */
-    .aux_hint = { LV_ALIGN_RIGHT_MID, -2, 61 },     /* the side button spans y 142-229 */
+    .wake_button = "front",     /* power_off wakes on the front button only */
+    /* Landscape anticlockwise: talk on the right edge, aux along the top
+     * (its portrait span y 142-229 is x 142-229 turned, centre +65). */
+    .talk_hint = { LV_ALIGN_RIGHT_MID, -4, 0 },
+    .aux_hint = { LV_ALIGN_TOP_RIGHT, -2, 2 },
     .frame_ms = 40,
     .init = init,
     .display_start = display_start,
